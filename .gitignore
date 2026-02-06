@@ -1,0 +1,5 @@
+hospital
+*.o
+frontend/public/beds.json
+backend/data/beds.json
+*.exe

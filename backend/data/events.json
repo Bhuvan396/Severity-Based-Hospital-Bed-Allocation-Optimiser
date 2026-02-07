@@ -1,0 +1,8 @@
+{
+  "logs": [
+    { "timestamp": "2026-02-08 01:06:49", "action": "ADMIT", "message": "Patient 23 (Sev 4) allocated Bed 37" },
+    { "timestamp": "2026-02-08 01:06:53", "action": "ADMIT", "message": "Patient 5 (Sev 2) allocated Bed 21" },
+    { "timestamp": "2026-02-08 01:06:58", "action": "ADMIT", "message": "Patient 23 (Sev 1) allocated Bed 1" },
+    { "timestamp": "2026-02-08 01:07:48", "action": "FORCE_DISCHARGE", "message": "Patient 23 force discharged from Bed 1" }
+  ]
+}

@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <time.h>
+#include <stdarg.h>
 
 #include "bed.h"
 #include "hash.h"
@@ -8,6 +9,7 @@
 #include "predict.h"
 #include "json.h"
 #include "decision.h"
+#include "logger.h"
 
 /* Find first free bed of required type */
 Bed* find_free_bed(Bed beds[], int count, int type) {
@@ -52,36 +54,49 @@ void manual_discharge_bed(
     // Perform discharge
     if (force) {
          printf("WARNING: Bed %d force discharged.\n", bed_id);
+         log_event("FORCE_DISCHARGE", "Patient %d force discharged from Bed %d", bed->current_patient_id, bed_id);
     } else {
          printf("Bed %d discharged successfully.\n", bed_id);
+         log_event("DISCHARGE", "Patient %d discharged from Bed %d", bed->current_patient_id, bed_id);
     }
     
     bed->state = BED_FREE;
     bed->current_patient_id = 0;
     bed->admit_time = 0;
 
-    // Attempt allocation from waiting queue (Non-Emergency only)
+    // Attempt allocation from waiting queue (Traverse for FIRST MATCH)
     if (!queue_empty(waiting)) {
-        // Peek enabling logic
-        Patient p = waiting->data[waiting->front];
-        
-        if (p.severity == bed->type) { // Simple type matching
-             p = dequeue(waiting);
+        int idx = waiting->front;
+        int found = 0;
+        int allocation_idx = -1;
+
+        for (int c = 0; c < waiting->count; c++) {
+            if (waiting->data[idx].severity == bed->type) {
+                allocation_idx = idx; 
+                found = 1;
+                break;
+            }
+            idx = (idx + 1) % MAX_WAIT;
+        }
+
+        if (found) {
+             Patient p = queue_remove_at(waiting, allocation_idx); // Remove specific patient
              
              bed->state = BED_OCCUPIED;
              bed->current_patient_id = p.patient_id;
              bed->admit_time = time(NULL);
              
-             // Prediction based on RECOVERY SCORE
-             long avg_stay = 60 * (6 - p.recovery_score);
+             // Prediction Logic
+             long avg_stay = (60 * (6 - p.recovery_score))*(1 + 0.1*(p.severity - 1));
              long discharge_time = time(NULL) + avg_stay;
              PredNode new_node = { bed->bed_id, discharge_time };
              pred_insert(predict_heap, new_node);
 
-             printf("Waiting patient %d allocated Bed %d automatically.\n", p.patient_id, bed->bed_id);
+             printf("REALLOCATE: Patient %d (Sev %d) allocated Bed %d from queue.\n", 
+                    p.patient_id, p.severity, bed->bed_id);
+             log_event("REALLOCATE", "Patient %d (Sev %d) allocated Bed %d from waiting queue", p.patient_id, p.severity, bed_id);
         } else {
-             // Keep ASCII clean
-            printf("Note: Head of queue (Patient %d, Type %d) does not match Bed Type %d. Bed remains Free.\n", p.patient_id, p.severity, bed->type);
+             printf("Bed remains FREE. No matching severity in queue.\n");
         }
     }
 }
@@ -118,10 +133,12 @@ void admit_patient(
         
         if (dec == DECISION_REJECT) {
             printf("\nREJECT: Patient %d. Admission not possible - ward full.\n", p.patient_id);
+            log_event("REJECT", "Patient %d (Sev %d, Emg 1) rejected - Ward Full", p.patient_id, p.severity);
             return;
         }
         if (dec == DECISION_RECOMMEND_TRANSFER) {
             printf("\nDECISION: Recommend transfer for Patient %d.\n", p.patient_id);
+            log_event("TRANSFER_SUGGEST", "Recommend transfer for Patient %d (Sev %d)", p.patient_id, p.severity);
             // Recommendation only. Do not queue.
             return;
         }
@@ -145,15 +162,27 @@ void admit_patient(
 
         printf("Patient %d allocated Bed %d.\n",
                p.patient_id, bed->bed_id);
+        log_event("ADMIT", "Patient %d (Sev %d) allocated Bed %d", p.patient_id, p.severity, bed->bed_id);
     } else {
         // Only enqueue NON-EMERGENCY patients
         if (p.emergency == 0) {
+            // Check for potential transfers before queuing
+            for (int i=0; i<bed_count; i++) {
+                if (beds[i].type == p.severity && beds[i].state == BED_DISCHARGE_APPROVED) {
+                    printf("NOTICE: Bed %d (Patient %d) is discharge-approved. Transfer is possible.\n",
+                           beds[i].bed_id, beds[i].current_patient_id);
+                    log_event("NOTICE", "Transfer possible to Bed %d for Patient %d", beds[i].bed_id, p.patient_id);
+                }
+            }
+
             enqueue(waiting, p);
             printf("No bed available. Patient %d added to waiting queue.\n",
                    p.patient_id);
+            log_event("ENQUEUE", "Patient %d (Sev %d) added to waiting queue", p.patient_id, p.severity);
         } else {
             // Emergency rejection if find_free_bed fails (should be caught by evaluate_emergency, but safety net)
              printf("\nREJECT: Patient %d. No standard bed available.\n", p.patient_id);
+             log_event("REJECT", "Patient %d (Sev %d, Emg 1) rejected - No Bed", p.patient_id, p.severity);
         }
     }
 }
@@ -200,6 +229,7 @@ void discharge_patient(
         if (confirm == 1) {
             bed->state = BED_DISCHARGE_APPROVED;
             printf("Bed %d marked as DISCHARGE APPROVED.\n", bed_id);
+            log_event("APPROVE_DISCHARGE", "Bed %d (Patient %d) marked for discharge", bed_id, bed->current_patient_id);
         }
     } 
     else if (bed->state == BED_DISCHARGE_APPROVED) {
@@ -208,28 +238,44 @@ void discharge_patient(
         scanf("%d", &confirm);
         if (confirm == 1) {
             printf("Patient %d discharged from Bed %d.\n", bed->current_patient_id, bed_id);
+            log_event("DISCHARGE", "Patient %d discharged from Bed %d", bed->current_patient_id, bed_id);
+            
             bed->state = BED_FREE;
             bed->current_patient_id = 0;
             bed->admit_time = 0;
             
-            // Queue Check Logic (Duplicated here to ensure flow consistency)
+            // Queue Check (Full Scan)
             if (!queue_empty(waiting)) {
-                Patient p = waiting->data[waiting->front];
-                if (p.severity == bed->type) {
-                     p = dequeue(waiting);
+                int idx = waiting->front;
+                int found = 0;
+                int allocation_idx = -1;
+
+                for (int c = 0; c < waiting->count; c++) {
+                    if (waiting->data[idx].severity == bed->type) {
+                        allocation_idx = idx; 
+                        found = 1;
+                        break;
+                    }
+                    idx = (idx + 1) % MAX_WAIT;
+                }
+
+                if (found) {
+                     Patient p = queue_remove_at(waiting, allocation_idx);
+                     
                      bed->state = BED_OCCUPIED;
                      bed->current_patient_id = p.patient_id;
                      bed->admit_time = time(NULL);
                      
-                     // Prediction based on Recovery Score
-                     long avg_stay = 60 * (6 - p.recovery_score);
+                     long avg_stay = (60 * (6 - p.recovery_score))*(1 + 0.1*(p.severity - 1));
                      long discharge_time = time(NULL) + avg_stay;
                      PredNode new_node = { bed->bed_id, discharge_time };
                      pred_insert(predict_heap, new_node);
 
-                     printf("Waiting patient %d allocated Bed %d automatically.\n", p.patient_id, bed->bed_id);
+                     printf("REALLOCATE: Patient %d (Sev %d) allocated Bed %d from queue.\n", 
+                            p.patient_id, p.severity, bed->bed_id);
+                     log_event("REALLOCATE", "Patient %d (Sev %d) allocated Bed %d from waiting queue", p.patient_id, p.severity, bed_id);
                 } else {
-                    printf("Note: Head of queue (Patient %d, Type %d) does not match Bed Type %d. Bed remains Free.\n", p.patient_id, p.severity, bed->type);
+                     printf("Bed remains FREE. No matching severity in queue.\n");
                 }
             }
         }
@@ -309,7 +355,8 @@ int main() {
                 break;
 
             case 3:
-                export_beds_to_json(beds, bed_count, "data/beds.json");
+                export_full_status_to_json(beds, bed_count, &waiting, &predict_heap, "data/beds.json");
+                export_logs_to_json("data/events.json");
                 break;
 
             case 4:
